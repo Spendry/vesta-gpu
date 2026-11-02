@@ -44,7 +44,7 @@ from .interp import parse
 FOLD_INIT = {'sum': '0.0f', 'max': '-INFINITY', 'min': 'INFINITY'}
 FOLD_STEP = {'sum': '{a} += {v};', 'max': '{a} = fmaxf({a}, {v});', 'min': '{a} = fminf({a}, {v});'}
 FOLD_COMB = {'sum': '{a} + {b}', 'max': 'fmaxf({a}, {b})', 'min': 'fminf({a}, {b})'}
-CFUNC = {'exp': 'expf', 'tanh': 'tanhf', 'sqrt': 'sqrtf'}
+CFUNC = {'exp': 'expf', 'tanh': 'tanhf', 'sqrt': 'sqrtf', 'cos': 'cosf', 'sin': 'sinf'}
 CTYPE = {'f32': 'float', 'f16': 'unsigned short', 'i32': 'int'}
 NW, BLOCK, TILE = 8, 256, 32
 PRIV_WORK = 1 << 15          # private if size x fold length is at most this

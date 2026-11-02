@@ -39,7 +39,7 @@ m := u ((* | /) u)*
 u := - u | p
 p := atom [ '[' e, ... ']' ]
 atom := NUMBER | NAME | FUNC '(' e ')' | '(' e ')'
-OP := sum | max | min        FUNC := exp | tanh | sqrt
+OP := sum | max | min        FUNC := exp | tanh | sqrt | cos | sin
 ```
 
 A fold or fork runs to the end of its expression. Wrap it in brackets to use it inside one.

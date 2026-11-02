@@ -15,7 +15,7 @@ import numpy as np
 # ------------------------------------------------------------------ lexer
 TOK = re.compile(r'\s*(?:(\d+\.\d*(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+|\d+)|([A-Za-z_]\w*)|(<-|->|==|<=|>=|[\[\](),:+\-*/?<>=]))')
 FOLD_OPS = {'sum': np.sum, 'max': np.max, 'min': np.min}
-FUNCS = {'exp': np.exp, 'tanh': np.tanh, 'sqrt': np.sqrt}
+FUNCS = {'exp': np.exp, 'tanh': np.tanh, 'sqrt': np.sqrt, 'cos': np.cos, 'sin': np.sin}
 CMP = {'==': np.equal, '<': np.less, '>': np.greater, '<=': np.less_equal, '>=': np.greater_equal}
 ARITH = {'+': np.add, '-': np.subtract, '*': np.multiply, '/': np.divide}
 
