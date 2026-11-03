@@ -18,18 +18,19 @@ def smollm_weights(hf):
     sd = hf.state_dict()
     st = lambda n, tr=True: torch.stack([sd[f'model.layers.{l}.{n}'].T if tr else sd[f'model.layers.{l}.{n}']
                                          for l in range(L)])
+    # q|k|v and gate|up joined along the output, as GPT-2's c_attn already is: one tile each
+    qkvw = torch.cat([st('self_attn.q_proj.weight'), st('self_attn.k_proj.weight'), st('self_attn.v_proj.weight')], 2)
+    guw = torch.cat([st('mlp.gate_proj.weight'), st('mlp.up_proj.weight')], 2)
     return dict(wte=sd['model.embed_tokens.weight'], nw=sd['model.norm.weight'],
                 inw=st('input_layernorm.weight', False), pnw=st('post_attention_layernorm.weight', False),
-                qw=st('self_attn.q_proj.weight'), kw=st('self_attn.k_proj.weight'), vw=st('self_attn.v_proj.weight'),
-                ow=st('self_attn.o_proj.weight'), gw=st('mlp.gate_proj.weight'), uw=st('mlp.up_proj.weight'),
-                dw=st('mlp.down_proj.weight'))
+                qkvw=qkvw, ow=st('self_attn.o_proj.weight'), guw=guw, dw=st('mlp.down_proj.weight'))
 
 class VestaSmolLM:
     def __init__(self, hf, dtype='f16', batch=1, tmax=1024, feedback=True, program=PROGRAMS / 'smollm.vst', timing=False, blocks_per_sm=None):
         tdt = TORCH_DT[dtype]
         self.W = {k: v.detach().to('cuda', tdt).contiguous() for k, v in smollm_weights(hf).items()}
         self.B, self.tmax = batch, tmax
-        self.keys = torch.zeros(batch, L, tmax, KV, 2, E // 2, device='cuda', dtype=tdt)
+        self.keys = torch.zeros(batch, L, tmax, KV, E, device='cuda', dtype=tdt)
         self.vals = torch.zeros(batch, L, tmax, KV, E, device='cuda', dtype=tdt)
         self.x = torch.zeros(batch, dtype=torch.int32, device='cuda')
         self.t = torch.zeros(1, dtype=torch.int32, device='cuda')

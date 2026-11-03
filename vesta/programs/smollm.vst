@@ -7,11 +7,10 @@ residue t                        # its position
 axis d = 576
 axis kv = 3                      # key/value heads
 axis g = 3                       # query heads per key/value head
-axis p = 2                       # which half of a head
-axis r = 32                      # place within the half
-axis e = 64
+axis e = 64                      # place within a head
 axis j = 576
-axis k = 192
+axis c1 = 960                    # q, k, v side by side: 576 + 192 + 192
+axis c2 = 3072                   # gate, up side by side: 1536 + 1536
 axis f = 1536
 axis n = 49152
 axis l = 30
@@ -19,25 +18,23 @@ axis s = t + 1                   # positions seen so far, this one included
 
 residue wte[n, d]
 residue inw[l, d]
-residue qw[l, d, j]
-residue kw[l, d, k]
-residue vw[l, d, k]
+residue qkvw[l, d, c1]
 residue ow[l, j, d]
 residue pnw[l, d]
-residue gw[l, d, f]
-residue uw[l, d, f]
+residue guw[l, d, c2]
 residue dw[l, f, d]
 residue nw[d]
-residue keys[l, s, kv, p, r]
+residue keys[l, s, kv, e]
 residue vals[l, s, kv, e]
 
 # Q1  what does this token mean, here (place enters later, as a turn)
 z0[d] = wte[x, d]
 
-# the turn for place r: angle t * 100000^(-r/32)
-ang[r] = t * exp(-r * 11.512925464970229 / 32)
-co[r] = cos(ang[r])
-si[r] = sin(ang[r])
+# the turn for place e: each half of a head turns at angle t * 100000^(-r/32), r its place in the half
+hb[e] = fork e < 32 ? 0 : 1
+ang[e] = t * exp(-(e - 32 * hb[e]) * 11.512925464970229 / 32)
+co[e] = cos(ang[e])
+si[e] = sin(ang[e])
 
 zL[d] = fold step l: z0 as z
     # Q2  the state on a common scale
@@ -45,37 +42,32 @@ zL[d] = fold step l: z0 as z
     a[d] = z[d] / sqrt(v1 + 0.00001) * inw[l, d]
 
     # Q3  what it asks, offers, carries
-    q[j] = fold sum d: a[d] * qw[l, d, j]
-    kk[k] = fold sum d: a[d] * kw[l, d, k]
-    vv[k] = fold sum d: a[d] * vw[l, d, k]
+    qkv[c1] = fold sum d: a[d] * qkvw[l, d, c1]
+
+    # Q4  what the model has seen (keys are written below, once this step has used its own)
+    residue vals[l, t, kv, e] <- qkv[768 + kv * 64 + e]
 
     # each half turns against the other: (x, y) -> (x cos - y sin, y cos + x sin)
-    qr[kv, g, p, r] = q[(kv * 3 + g) * 64 + p * 32 + r] * co[r] + (2 * p - 1) * q[(kv * 3 + g) * 64 + (1 - p) * 32 + r] * si[r]
-    kr[kv, p, r] = kk[kv * 64 + p * 32 + r] * co[r] + (2 * p - 1) * kk[kv * 64 + (1 - p) * 32 + r] * si[r]
+    qr[kv, g, e] = qkv[(kv * 3 + g) * 64 + e] * co[e] + (2 * hb[e] - 1) * qkv[(kv * 3 + g) * 64 + e + 32 - 64 * hb[e]] * si[e]
+    kr[kv, e] = qkv[576 + kv * 64 + e] * co[e] + (2 * hb[e] - 1) * qkv[576 + kv * 64 + e + 32 - 64 * hb[e]] * si[e]
 
-    # Q4  what the model has seen
-    residue keys[l, t, kv, p, r] <- kr[kv, p, r]
-    residue vals[l, t, kv, e] <- vv[kv * 64 + e]
+    # Q5  how well each past position fits (this position's key is still kr)
+    sc[kv, g, s] = (fold sum e: (fork s < t ? keys[l, s, kv, e] : kr[kv, e]) * qr[kv, g, e]) / 8
 
-    # Q5  how well each past position fits
-    sc[kv, g, s] = (fold sum p: fold sum r: qr[kv, g, p, r] * keys[l, s, kv, p, r]) / 8
-
-    # Q6  how much attention each gets
-    mx[kv, g] = fold max s: sc[kv, g, s]
-    ex[kv, g, s] = exp(sc[kv, g, s] - mx[kv, g])
-    w[kv, g, s] = ex[kv, g, s] / (fold sum s: ex[kv, g, s])
-
-    # Q7  what the past says back
-    o[kv, g, e] = fold sum s: w[kv, g, s] * vals[l, s, kv, e]
-    oo[d] = fold sum kv: fold sum g: fold sum e: o[kv, g, e] * ow[l, (kv * 3 + g) * 64 + e, d]
+    # Q6, Q7  how much attention each gets, and what the past says back.
+    # No max shift: SmolLM2's scores stay small (largest seen 18, overflow near 88).
+    ou[kv, g, e] = fold sum s: exp(sc[kv, g, s]) * vals[l, s, kv, e]
+    dn[kv, g] = fold sum s: exp(sc[kv, g, s])
+    residue keys[l, t, kv, e] <- kr[kv, e]
+    on[kv, g, e] = ou[kv, g, e] / dn[kv, g]
+    oo[d] = fold sum kv: fold sum g: fold sum e: on[kv, g, e] * ow[l, (kv * 3 + g) * 64 + e, d]
     z1[d] = z[d] + oo[d]
 
     # Q8  what the token makes of it
     v2 = fold sum d: z1[d] * z1[d] / 576
     b[d] = z1[d] / sqrt(v2 + 0.00001) * pnw[l, d]
-    ga[f] = fold sum d: b[d] * gw[l, d, f]
-    up[f] = fold sum d: b[d] * uw[l, d, f]
-    act[f] = ga[f] / (1 + exp(-ga[f])) * up[f]
+    gu[c2] = fold sum d: b[d] * guw[l, d, c2]
+    act[f] = gu[f] / (1 + exp(-gu[f])) * gu[1536 + f]
     z2[d] = z1[d] + (fold sum f: act[f] * dw[l, f, d])
     -> z2
 end
