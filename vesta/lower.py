@@ -65,6 +65,10 @@ BIG = 1 << 16                # a residue this large is never re-read per block
 REG_MAX = 8                  # register axes: at most this many accumulators
 LANE_MIN = 64                # lane-split a fold only if it is at least this long
 KS_MAX = 2048                # split-K: work items per tile statement are capped at this
+ACCUM = True                 # split-K pieces add into the output (fixed point, so the order can't matter)
+                             # instead of a last block summing the partials. Run 06: -246 us at B1
+SPLIT_JOBS = True            # an emit runs as early as its inputs allow, and thread statements count
+                             # down from the last block, so idle blocks take them. Run 06: -41 us at B1
 
 @dataclass
 class Lowered:
@@ -133,7 +137,7 @@ def batch_lift(stmts, B, per_token, bax='bt'):
 
 # ---------------------------------------------------------------- the lowering
 class Lower:
-    def __init__(self, stmts, res, axis_max, outputs):
+    def __init__(self, stmts, res, axis_max, outputs, acc_off=frozenset(), zero_at=None):
         self.res, self.axis_max, self.outputs = res, axis_max, set(outputs)
         self.ext, self.static = {}, {}
         self.steps = set()            # step variables (loop counters)
@@ -151,6 +155,7 @@ class Lower:
         self.scan_uses(self.stmts)
         self.find_aliases(self.stmts)
         self.stmts = self.inline(self.stmts)
+        if SPLIT_JOBS: self.stmts = self.move_emits(self.stmts)
         self.uses = {}; self.scan_uses(self.stmts)
         self.groups = {}              # id(first stmt) -> (prefix, [stmts])
         self.in_group = set()
@@ -158,6 +163,15 @@ class Lower:
         self.private = set()
         self.find_private(self.stmts)
         self.counters = 2             # bar[0:2] is the grid barrier; split-K tile counters follow
+        # accumulated tiles (ACCUM), and their outputs, which are stored as fixed point everywhere
+        self.acc_tiles = self.find_acc(self.stmts, acc_off) if ACCUM else {}
+        self.fx = {self.root(n) for n in self.acc_tiles}
+        # stage bookkeeping: what each barrier-delimited stage touches, so an accumulated
+        # output can be zeroed in a stage between its last reader and its next writer
+        self.stage_touch, self.cur_touch, self.nbar = [], set(), 0
+        self.zero_at = zero_at or {}  # barrier number -> roots to zero just before it
+        self.acc_used, self.acc_fail, self.frame = [], set(), None
+        self.dirty_w = {}             # emitted residue -> its write index, since the last barrier
         self.layout(self.stmts)
 
     # ---------------- facts about the program
@@ -380,6 +394,64 @@ class Lower:
             if s[0] == 'step': self.find_private(s[6]); continue
             if s[0] == 'let' and id(s) not in self.in_group and self.priv_ok(s): self.private.add(s[1])
 
+    def acc_terms(self, e, fold):
+        """e as c + fold: the terms of e's top '+' chain other than fold, or None
+        if fold is not one of those terms (an epilogue that isn't 'c + v')"""
+        terms = []
+        def flat(x):
+            if x[0] == 'bin' and x[1] == '+': flat(x[2]); flat(x[3])
+            else: terms.append(x)
+        flat(e)
+        if sum(t is fold for t in terms) != 1: return None
+        return [t for t in terms if t is not fold]
+
+    def find_acc(self, ss, acc_off, in_step=False):
+        """tile statements inside a step loop whose value is c + (sum over the tile's fold),
+        c free of the output's own storage: their split-K pieces can add into the output"""
+        out = {}
+        for s in ss:
+            if s[0] == 'step': out.update(self.find_acc(s[6], acc_off, True)); continue
+            if not in_step or s[0] != 'let' or s[1] in acc_off or s[1] in self.private: continue
+            if id(s) in self.in_group or self.root(s[1]) in self.outputs or not self.tile_ok(s): continue
+            c = self.acc_terms(s[3], self.top_folds(s[3])[0])
+            if c is None or any(self.root(n) == self.root(s[1]) for t in c for n, _ in self.reads(t)): continue
+            out[s[1]] = True
+        return out
+
+    def guard_disjoint(self, e, R, W):
+        """every read of residue R in e sits in the true branch of 'fork a < b' with a at
+        some index position where the write index W has b: the reads never meet the write"""
+        def apart(ix, g):
+            a, b = (g[2], g[3]) if g[1] == '<' else (g[3], g[2]) if g[1] == '>' else (None, None)
+            return a is not None and len(ix) == len(W) and any(ix[p] == a and W[p] == b for p in range(len(ix)))
+        def walk(x, guards):
+            if not (isinstance(x, tuple) and x and isinstance(x[0], str)): return True
+            if x[0] == 'fork':
+                c = x[1]
+                return walk(c, guards) and walk(x[2], guards + ([c] if c[0] == 'bin' else [])) and walk(x[3], guards)
+            if x[0] == 'idx' and x[1] == R and not any(apart(x[2], g) for g in guards): return False
+            return all(walk(y, guards) for z in x[1:] for y in (z if isinstance(z, list) else [z]))
+        return walk(e, [])
+
+    def move_emits(self, ss):
+        """an emit moves up past statements that neither make what it reads nor read what it
+        writes (reads the fork guard keeps apart don't count). It stops at another emit, so a
+        tile still picks up the emits that ride on it. Then it can run on blocks idle in that stage."""
+        out = []
+        for s in ss:
+            if s[0] == 'step': out.append(s[:6] + (self.move_emits(s[6]),)); continue
+            out.append(s)
+            if s[0] != 'emit': continue
+            needs = {self.root(n) for x in s[2] + [s[3]] for n, _ in self.reads(x)}
+            k = len(out) - 1
+            while k > 0:
+                t = out[k - 1]
+                if t[0] != 'let' or self.root(t[1]) in needs: break
+                if any(n == s[1] for n, _ in self.reads(t[3])) and not self.guard_disjoint(t[3], s[1], s[2]): break
+                k -= 1
+            if k < len(out) - 1: out.insert(k, out.pop())
+        return out
+
     def layout(self, ss):
         """global scratch for shared-across-threads values, shared memory for
         private ones (intervals over statement order, reused when dead)"""
@@ -417,7 +489,9 @@ class Lower:
         for n, axes in self.axes_of.items():
             r = self.root(n)
             if r in self.private or r in self.g: continue
-            self.g[r] = self.goff; self.goff += max(1, math.prod(self.static[a] for a in self.axes_of[r]))
+            size = max(1, math.prod(self.static[a] for a in self.axes_of[r]))
+            if r in self.fx: self.goff += self.goff % 2; size *= 2          # int64, 8-byte aligned
+            self.g[r] = self.goff; self.goff += size
 
     # ---------------- code for expressions
     def new(self, stem):
@@ -438,6 +512,11 @@ class Lower:
             rf = self.addr(shape[:nreg], idx[:nreg]); kf = self.addr(shape[nreg:], idx[nreg:])
             return f'sh_f[{off} + ({rf}) * {pce} + ({kf}) - {p0}]', True
         return (f'sh_f[{self.sh[r]} + {a}]', True) if r in self.private else (f'S[{self.g[r]} + {a}]', False)
+
+    def gload(self, r, a):
+        """read element a of global value r (fixed point converts back to float)"""
+        if r in self.fx: return f'fx2f(__ldcg((const long long*)(S + {self.g[r]}) + ({a})))'
+        return f'__ldcg(S + {self.g[r]} + {a})'
 
     def stage(self, ss, i, out, ind):
         """before a run of private statements: a global value that two or more
@@ -461,7 +540,7 @@ class Lower:
             size = math.prod(self.static[a] for a in self.axes_of[n])
             out.append(f'{ind}#pragma unroll 4')
             out.append(f'{ind}for (int i_ = threadIdx.x; i_ < {size}; i_ += BLOCKDIM) '
-                       f'sh_f[{off} + i_] = __ldcg(S + {self.g[n]} + i_);')
+                       f'sh_f[{off} + i_] = {self.gload(n, "i_")};')
             self.staged[n] = off; off += size
         self.sh_floats = max(self.sh_floats, off)
         out.append(f'{ind}__syncthreads();')
@@ -489,7 +568,9 @@ class Lower:
             n, idx = e[1], [f'(int)({self.ex(i, out, ind, cx)})' for i in e[2]]
             if n in self.axes_of:
                 ref, shared = self.loc(n, idx)
-                return ref if shared else f'__ldcg({ref.replace("S[", "S + ", 1)[:-1]})'
+                if shared: return ref
+                r = self.root(n)
+                return self.gload(r, self.addr(tuple(self.static[a] for a in self.axes_of[r]), idx))
             shape, dt = self.res[n]
             a = self.addr(shape, idx)
             raw = f'__ldcg(R_{n} + {a})' if n in self.emitted else f'R_{n}[{a}]'
@@ -512,7 +593,12 @@ class Lower:
         raise ValueError(k)
 
     def store(self, name, axes, v):
-        ref, _ = self.loc(name, [f'ax_{a}' for a in axes]); return f'{ref} = {v};'
+        idx = [f'ax_{a}' for a in axes]
+        ref, shared = self.loc(name, idx)
+        r = self.root(name)
+        if shared or r not in self.fx: return f'{ref} = {v};'
+        a = self.addr(tuple(self.static[x] for x in self.axes_of[r]), idx)
+        return f'((long long*)(S + {self.g[r]}))[{a}] = f2fx({v});'
 
     # ---------------- choosing a placement
     def top_folds(self, e):
@@ -577,11 +663,32 @@ class Lower:
             if self.readers.get(w, set()) - {sig}: return True
         return False
 
+    def zero_stage(self, r, T, fr):
+        """the barrier number that ends the stage just before stage T in its loop body, if
+        that stage leaves r alone: the last reader of r's old value is before it, the
+        writers of the new value after it"""
+        if fr is None or not fr.get('end_barrier'): return None
+        s0, s1 = fr['start'], fr['end']
+        if s1 - s0 < 2 or not s0 <= T < s1: return None
+        Z = T - 1 if T > s0 else s1 - 1
+        if r in self.stage_touch[Z]: return None
+        if T == s0:           # iteration 0's zero comes from the previous launch's last iteration
+            if any(r in t for t in self.stage_touch[:s0] + self.stage_touch[s1:] + [self.cur_touch]): return None
+        return Z
+
+    def unguarded(self, reads, e):
+        """reads that can see a write since the last barrier: a read of an emitted residue
+        that the fork guard keeps apart from the emit's index is left out"""
+        if not SPLIT_JOBS: return reads
+        keep = {n for n, W in self.dirty_w.items() if W is not None and self.guard_disjoint(e, n, W)}
+        return [(n, ix) for n, ix in reads if n not in keep]
+
     def note(self, reads, writes, sig):
         for n, _ in reads:
             r = self.root(n)
+            self.cur_touch.add(r)
             if r not in self.private: self.readers.setdefault(r, set()).add(sig)
-        for w in writes: self.dirty[w] = sig
+        for w in writes: self.dirty[w] = sig; self.cur_touch.add(w)
 
     def mark(self, out, ind, label):
         """timing: time since the previous mark, summed per site (thread 0's view)"""
@@ -591,9 +698,14 @@ class Lower:
                    f'TS[{k}] += t_ - tlast; tlast = t_; }}')
 
     def barrier(self, out, ind):
+        # accumulated outputs whose next writer is in the stage after this one start from 0
+        for r in sorted(self.zero_at.get(self.nbar, ())):
+            n = math.prod(self.static[a] for a in self.axes_of[r])
+            out.append(f'{ind}for (int i_ = nthr - 1 - gtid; i_ < {n}; i_ += nthr) ((long long*)(S + {self.g[r]}))[i_] = 0;')
         out.append(f'{ind}grid_sync(bar, nblk);'); self.barriers += self.mult
+        self.stage_touch.append(self.cur_touch); self.cur_touch = set(); self.nbar += 1
         self.mark(out, ind, '  (barrier wait)')
-        self.dirty, self.readers = {}, {}
+        self.dirty, self.readers, self.dirty_w = {}, {}, {}
         # prefetches queued by the last tile go out here: its own reads are done, DRAM is free
         for st, shift in self.pending_pf: self.prefetch(st, shift, out, ind)
         if self.pending_pf: self.mark(out, ind, '  (prefetch issue)')
@@ -603,6 +715,8 @@ class Lower:
     def spread(self, axes, scope, unit, body_fn, out, ind):
         me, n = {('grid', 'thread'): ('gtid', 'nthr'), ('grid', 'warp'): ('gwarp', 'nwarp'),
                  ('block', 'thread'): ('(int)threadIdx.x', 'BLOCKDIM'), ('block', 'warp'): ('warp', 'NWARP')}[(scope, unit)]
+        if SPLIT_JOBS and (scope, unit) == ('grid', 'thread'):
+            me = '(nthr - 1 - gtid)'     # from the last block down: lanes, tiles and groups start at block 0
         if not axes:
             out.append(f'{ind}if ({me} == 0) {{'); body_fn(out, ind + '    '); out.append(f'{ind}}}'); return
         total = ' * '.join(f'({self.ext[a]})' for a in axes)
@@ -827,7 +941,7 @@ class Lower:
         out.append(f'{i1}}}')
         out.append(f'{ind}}}')
 
-    def split(self, name, axes, e, kind, folds, lam, reg, epi, out, ind, emits=(), scope='grid', bound=()):
+    def split(self, name, axes, e, kind, folds, lam, reg, epi, out, ind, emits=(), scope='grid', bound=(), accum=False):
         """tile or lane placement with register axes and epilogue statements"""
         fold = folds[0]
         RN = math.prod(self.static[a] for a in reg) if reg else 1
@@ -875,7 +989,7 @@ class Lower:
                     size = math.prod(self.static[a] for a in self.axes_of[n])
                     out.append(f'{ind}#pragma unroll 4')
                     out.append(f'{ind}for (int i_ = threadIdx.x; i_ < {size}; i_ += BLOCKDIM) '
-                               f'sh_f[{off} + i_] = __ldcg(S + {self.g[n]} + i_);')
+                               f'sh_f[{off} + i_] = {self.gload(n, "i_")};')
                     self.staged[n] = off; off += size
                 self.sh_floats = max(self.sh_floats, off)
                 out.append(f'{ind}__syncthreads();')
@@ -931,7 +1045,7 @@ class Lower:
             off = self.stage_base
             for n in pickc:
                 out.append(f'{i2}  for (int i_ = threadIdx.x; i_ < {RN} * pn_; i_ += BLOCKDIM) {{ const int r_ = i_ / pn_, q_ = i_ % pn_; '
-                           f'sh_f[{off} + r_ * {PCE} + q_] = __ldcg(S + {self.g[n]} + r_ * {kstatic} + {p0} + q_); }}')
+                           f'sh_f[{off} + r_ * {PCE} + q_] = {self.gload(n, f"r_ * {kstatic} + {p0} + q_")}; }}')
                 self.chunk[n] = (off, PCE, p0, len(reg)); off += RN * PCE
             self.sh_floats = max(self.sh_floats, off)
             out.append(f'{i2}  __syncthreads();')
@@ -1009,7 +1123,26 @@ class Lower:
                 o.append(f'{i}        R_{rn}[{self.addr(shape, ix)}] = {"f2h(" + ev_c + ")" if dt == "f16" else ev_c}; }} }}')
             o.append(f'{i}  }}')
             o.append(f'{i}}}')
-        if KCAP == 1 or scope == 'block':
+        if accum and (KCAP == 1 or scope == 'block'): self.acc_fail.add(name); accum = False
+        if accum:
+            # each piece adds its sums straight into the output (zeroed a stage earlier):
+            # no partial store, fence, counter or last-block sum. The first piece brings c.
+            r = self.root(name)
+            a = self.addr(tuple(self.static[x] for x in self.axes_of[r]), [f'ax_{x}' for x in axes])
+            i4 = i2 + '        '
+            out.append(f'{i2}if (warp == 0 && ok_{tl}) {{')
+            out.append(f'{i2}    #pragma unroll')
+            out.append(f'{i2}    for (int vv = 0; vv < {VEC}; ++vv) {{')
+            out.append(f'{i2}      for (int rr = 0; rr < {RN}; ++rr) {{')
+            out.append(f'{i4}const int ax_{lam} = l0_{tl} + vv;')
+            self.decode_reg(reg, 'rr', out, i4)
+            out.append(f'{i4}float {v} = {acc}[rr * {VEC} + vv];')
+            out.append(f'{i4}if (ks_{tl} == 0) {v} = {self.ex(e, out, i4, {"subst": {id(fold): v}})};')
+            out.append(f'{i4}atomicAdd((unsigned long long*)(S + {self.g[r]}) + ({a}), (unsigned long long)f2fx({v}));')
+            out.append(f'{i2}      }}')
+            out.append(f'{i2}    }}')
+            out.append(f'{i2}}}')
+        elif KCAP == 1 or scope == 'block':
             out.append(f'{i2}if (warp == 0 && ok_{tl}) {{'); finish_t(out, i2 + '    '); out.append(f'{i2}}}')
         else:
             # partial sums to scratch; the last block of this tile adds them in order
@@ -1087,6 +1220,7 @@ class Lower:
                     shape, dt = self.res[name]
                     o.append(f'{ii}R_{name}[{self.addr(shape, ix)}] = {"f2h(" + v + ")" if dt == "f16" else v};')
                 self.spread(axes, 'grid', 'thread', body, out, ind)
+                self.dirty_w[name] = None if name in self.dirty else idx   # two emits since the barrier: no guard rule
                 self.note(reads, [name], sig); self.plan.append((f'emit {name}', 'thread')); i += 1
                 self.mark(out, ind, f'emit {name}'); continue
             if k == 'let':
@@ -1105,7 +1239,7 @@ class Lower:
                 end_run = True
             else: end_run = False
             reads = self.reads(e)
-            if self.need_barrier(reads, [], ('private',), axes): self.barrier(out, ind)
+            if self.need_barrier(self.unguarded(reads, e), [], ('private',), axes): self.barrier(out, ind)
             out.append(f'{ind}__syncthreads();')
             tops = self.top_folds(e)
             if len(tops) == 1 and math.prod(self.static[a] for a in axes) <= 4 and self.static[tops[0][2]] >= 256:
@@ -1119,7 +1253,9 @@ class Lower:
         kind, folds, lam, reg = self.placement(name, axes, e)
         reads = self.reads(e)
         self.tmp += 1; sig = ('u', self.tmp) if kind != 'thread' else ('thread', tuple(axes))
-        if self.need_barrier(reads, [r], sig, axes): self.barrier(out, ind)
+        acc = name in self.acc_tiles
+        if acc and kind != 'tile': self.acc_fail.add(name); acc = False
+        if self.need_barrier(self.unguarded(reads, e), [r], sig, axes): self.barrier(out, ind)
         if kind == 'thread' or (kind == 'lane' and len(folds) > 1):
             unit = self.simple(name, axes, e, 'grid', out, ind)
             self.note(reads, [r], sig); self.plan.append((name, unit))
@@ -1147,9 +1283,19 @@ class Lower:
             if tr in self.dirty or self.readers.get(tr): ok = False
             if not ok: break
             epi.append((t[1], list(t[2]), t[3])); mine.add(tr); reads += self.reads(t[3]); j += 1
+        if acc and epi: self.acc_fail.add(name); acc = False      # an epilogue needs the finished sum
+        if acc:
+            # no finisher to ride on: the emits that follow run as their own statements in the
+            # next stage, which must not read what they write (unless the fork guard keeps it apart)
+            k = j
+            while k < len(ss) and ss[k][0] == 'emit': k += 1
+            if k > j and k < len(ss) and ss[k][0] == 'let' and any(
+                    any(n == t[1] for n, _ in self.reads(ss[k][3])) and not self.guard_disjoint(ss[k][3], t[1], t[2])
+                    for t in ss[j:k]):
+                self.acc_fail.add(name); acc = False
         # emits that copy a slice of this tile's output: written from its epilogue
         emits = []
-        while kind == 'tile' and j < len(ss) and ss[j][0] == 'emit':
+        while kind == 'tile' and not acc and j < len(ss) and ss[j][0] == 'emit':
             m = self.emit_map(ss[j], r, axes, lam)
             if m is None or ss[j][1] in self.dirty or self.readers.get(ss[j][1]): break
             er = [(n, ix) for x in ss[j][2] + [ss[j][3]] for n, ix in self.reads(x)]
@@ -1159,9 +1305,11 @@ class Lower:
             tiles = [t for t in ss if t[0] == 'let' and self.root(t[1]) not in self.private and self.tile_ok(t)]
             if tiles and ss[i] is tiles[0] and 'ahead' in PREFETCH: self.pending_pf += [(t, 0) for t in tiles[1:]]
             if tiles and ss[i] is tiles[-1] and 'wrap' in PREFETCH: self.pending_pf += [(tiles[0], 1)]
-        self.split(name, axes, e, kind, folds, lam, reg, epi, out, ind, emits)
+        if acc: self.acc_used.append((name, r, len(self.stage_touch), self.frame))
+        self.split(name, axes, e, kind, folds, lam, reg, epi, out, ind, emits, accum=acc)
         self.note(reads, list(mine), sig)
-        self.plan.append((name, f'{kind}' + (f' reg={",".join(reg)}' if reg else '')
+        self.plan.append((name, f'{kind}' + (' acc' if acc and name not in self.acc_fail else '')
+                          + (f' reg={",".join(reg)}' if reg else '')
                           + (f' +{",".join([x[0] for x in epi] + ["emit " + m[0][1] for m in emits])}' if epi or emits else '')))
         return j
 
@@ -1251,10 +1399,17 @@ class Lower:
         out.append(f'{ind}for (int ax_{var} = 0; ax_{var} < {self.ext[var]}; ++ax_{var}) {{')
         m = self.mult; self.mult *= self.static[var]
         outer, self.step_var = self.step_var, var
+        # the loop body's stages, for placing zeros of accumulated outputs (stage 'start' also
+        # holds any code before the loop that no barrier separates from it)
+        frame, outer_frame = {'start': len(self.stage_touch)}, self.frame
+        self.frame = frame
         self.gen([b for b in blk if b[0] != 'ret'], out, ind + '    ')
         if not (ret[0] == 'name' and self.root(ret[1]) == c):
             self.gen_let([('let', carry, axes, ret)], 0, out, ind + '    ')
+        frame['end_barrier'] = bool(self.dirty)
         if self.dirty: self.barrier(out, ind + '    ')
+        frame['end'] = len(self.stage_touch)
+        self.frame = outer_frame
         self.pending_pf = []                         # nothing queued crosses out of the loop
         self.step_var = outer
         self.mult = m
@@ -1271,6 +1426,9 @@ __device__ __forceinline__ float hv(uint2 w, int i) { unsigned u = i < 2 ? w.x :
 __device__ __forceinline__ float hv(unsigned int w, int i) { return h2f((unsigned short)((i & 1) ? (w >> 16) : (w & 0xffffu))); }
 __device__ __forceinline__ float fv(float4 w, int i) { return i == 0 ? w.x : i == 1 ? w.y : i == 2 ? w.z : w.w; }
 __device__ __forceinline__ float fv(float2 w, int i) { return i == 0 ? w.x : w.y; }
+// accumulated outputs are int64 fixed point: integer adds give the same bits in any order
+__device__ __forceinline__ long long f2fx(float x) { return __float2ll_rn(x * 4294967296.0f); }
+__device__ __forceinline__ float fx2f(long long v) { return __ll2float_rn(v) * 2.3283064365386963e-10f; }
 // Grid barrier. Safe only under a cooperative launch: every block is resident.
 // bar.sync orders the block's writes before thread 0's release-add; the
 // acquire spin plus bar.sync makes every other block's writes visible after.
@@ -1293,18 +1451,34 @@ __device__ __forceinline__ void grid_sync(unsigned* bar, unsigned nblk) {
 
 def lower(text, res, axis_max, batch=1, per_token=(), outputs=(), feedback=None, timing=False):
     stmts = batch_lift(parse(text), batch, set(per_token))
-    L = Lower(stmts, res, axis_max, outputs)
-    L.dirty, L.readers, L.tile_rn, L.timing, L.sites = {}, {}, 1, timing, []
-    body = []
-    L.gen(L.stmts, body, '    ')
-    if feedback:
-        L.barrier(body, '    ')
-        for dst, src in feedback.items():
-            if isinstance(src, int):
-                body.append(f'    if (gtid == 0) R_{dst}[0] += {src};')
-            else:
-                r = L.root(src); n = math.prod(L.static[a] for a in L.axes_of[r])
-                body.append(f'    if (gtid < {n}) R_{dst}[gtid] = (int)__ldcg(S + {L.g[r]} + gtid);')
+    def build(acc_off, zero_at):
+        L = Lower(stmts, res, axis_max, outputs, acc_off, zero_at)
+        L.dirty, L.readers, L.tile_rn, L.timing, L.sites = {}, {}, 1, timing, []
+        body = []
+        L.gen(L.stmts, body, '    ')
+        if feedback:
+            L.barrier(body, '    ')
+            for dst, src in feedback.items():
+                if isinstance(src, int):
+                    body.append(f'    if (gtid == 0) R_{dst}[0] += {src};')
+                else:
+                    r = L.root(src); n = math.prod(L.static[a] for a in L.axes_of[r])
+                    assert r not in L.fx, src
+                    body.append(f'    if (gtid < {n}) R_{dst}[gtid] = (int)__ldcg(S + {L.g[r]} + gtid);')
+        return L, body
+    # accumulated tiles: generate, find each one's zero stage, drop the ones that have none
+    # (they keep the last-block sum), repeat; then generate once more with the zeros in
+    acc_off = set()
+    while True:
+        L, body = build(frozenset(acc_off), None)
+        bad, zero_at = set(L.acc_fail), {}
+        for name, r, T, fr in L.acc_used:
+            z = None if name in bad else L.zero_stage(r, T, fr)
+            if z is None: bad.add(name)
+            else: zero_at.setdefault(z, set()).add(r)
+        if not bad: break
+        acc_off |= bad
+    if zero_at: L, body = build(frozenset(acc_off), zero_at)
     params, args = [], []
     for name, (shape, dt) in res.items():
         em = name in L.emitted or (feedback and name in feedback)
