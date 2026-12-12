@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+type: software
+title: "Vesta GPU"
+abstract: "A four-form language whose compiler runs a GPT-2 decode step as one persistent CUDA kernel: 1.25x torch.compile at batch 1, reading only weights and KV from GPU memory"
+authors:
+  - family-names: "Pendry"
+    given-names: "S."
+    orcid: "https://orcid.org/0009-0007-3989-0951"
+repository-code: "https://github.com/Spendry/vesta-gpu"
+license:
+  - MIT
+  - CC-BY-4.0
+keywords:
+  - "compiler"
+  - "cuda"
+  - "gpt-2"
+  - "gpu-kernels"
+  - "llm-inference"
+  - "pytorch"
