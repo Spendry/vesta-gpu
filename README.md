@@ -2,7 +2,7 @@
 
 > Part of my [portfolio](https://github.com/Spendry/portfolio).
 
-Vesta is a small language with four forms: **law**, **fold**, **fork** and **residue**. Its compiler turns a program into **one CUDA kernel per decode step**. Written in Vesta, GPT-2 small decodes at **1,278 tokens per second** on an RTX 5070. That's 1.25 times PyTorch's `torch.compile` with CUDA graphs. Every byte it reads from GPU memory is a weight or a cached key or value, to within 5% of that floor.
+Vesta is a small language with four forms: **law**, **fold**, **fork** and **residue**. Its compiler turns a program into **one CUDA kernel per decode step**. Written in Vesta, GPT-2 small decodes at **1,342 tokens per second** on an RTX 5070. That's 1.31 times PyTorch's `torch.compile` with CUDA graphs. Every byte it reads from GPU memory is a weight or a cached key or value, to within 5% of that floor.
 
 ## What it does
 
@@ -14,10 +14,10 @@ Measured on an RTX 5070, fp16 weights, 256 generated tokens after a 128-token pr
 
 | | Batch 1 | Batch 8 |
 |---|---|---|
-| Vesta | **1,278 tok/s** | **4,483 tok/s** |
-| `torch.compile` + CUDA graph | 1,024 tok/s | 2,364 tok/s |
-| PyTorch eager, CUDA graph | 899 tok/s | 6,566 tok/s |
-| PyTorch eager | 128 tok/s | 962 tok/s |
+| Vesta | **1,342 tok/s** | **5,010 tok/s** |
+| `torch.compile` + CUDA graph | 1,028 tok/s | 2,377 tok/s |
+| PyTorch eager, CUDA graph | 901 tok/s | 6,607 tok/s |
+| PyTorch eager | 131 tok/s | 979 tok/s |
 
 Vesta's tokens match PyTorch's exactly at both batch sizes. At batch 8, plain CUDA graphs are still faster. That gap is open work.
 
