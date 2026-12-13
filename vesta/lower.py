@@ -64,6 +64,8 @@ PREFETCH = set()             # L2 prefetch of later tiles: 'ahead' (this step), 
 BIG = 1 << 16                # a residue this large is never re-read per block
 REG_MAX = 8                  # register axes: at most this many accumulators
 LANE_MIN = 64                # lane-split a fold only if it is at least this long
+LANE_PPW = 1                 # lane points per warp per pass, for folds of at most LANE_PPW_FOLD.
+LANE_PPW_FOLD = 64           # 4 measured -48 us at GPT-2 B8 (1.602 -> 1.553 ms), 8 -38; off until G7 decides
 KS_MAX = 2048                # split-K: work items per tile statement are capped at this
 ACCUM = True                 # split-K pieces add into the output (fixed point, so the order can't matter)
                              # instead of a last block summing the partials. Run 06: -246 us at B1
@@ -729,27 +731,37 @@ class Lower:
         body_fn(out, ind + '    ')
         out.append(f'{ind}}}')
 
-    def spread_lanes(self, axes, RN, value_fn, store_fn, out, ind):
+    def spread_lanes(self, axes, RN, value_fn, store_fn, out, ind, ppw=1):
         """grid warps, one lane-split point each, as before; but a block's 8 warps take
         8 neighbouring points, park their values in shared memory, and 8*RN threads
         store them together. One 4 B store from one lane costs a whole 32 B sector;
-        8 neighbouring values fill it. value_fn(o, i) leaves value rr in tsh[warp*RN+rr]
-        (lane 0); store_fn(o, i, src) stores src at the decoded point."""
+        8 neighbouring values fill it. value_fn(o, i, slot) leaves value rr in
+        tsh[slot*RN+rr] (lane 0); store_fn(o, i, src) stores src at the decoded point.
+        ppw > 1: each warp takes ppw points per pass, so a short fold's loads overlap."""
         total = ' * '.join(f'({self.ext[a]})' for a in axes)
         c = self.new('c')
+        span = f'NWARP * {ppw}' if ppw > 1 else 'NWARP'
         def decode(o, i, flat):
             o.append(f'{i}int r_{c} = {flat};')
             for a in reversed(axes):
                 o.append(f'{i}const int ax_{a} = r_{c} % ({self.ext[a]}); r_{c} /= ({self.ext[a]});')
-        out.append(f'{ind}for (int {c} = blockIdx.x * NWARP; {c} < {total}; {c} += gridDim.x * NWARP) {{   // uniform per block')
+        out.append(f'{ind}for (int {c} = blockIdx.x * {span}; {c} < {total}; {c} += gridDim.x * {span}) {{   // uniform per block')
         i1 = ind + '    '
-        out.append(f'{i1}if ({c} + warp < {total}) {{')
-        decode(out, i1 + '    ', f'{c} + warp')
-        value_fn(out, i1 + '    ')
+        if ppw > 1:
+            out.append(f'{i1}#pragma unroll')
+            # no guard: a point past the end reads the last point's data and its value is never
+            # stored, so the ppw points' loads can all be in flight together
+            out.append(f'{i1}for (int k_ = 0; k_ < {ppw}; ++k_) {{')
+            decode(out, i1 + '    ', f'min({c} + k_ * NWARP + warp, ({total}) - 1)')
+            value_fn(out, i1 + '    ', 'k_ * NWARP + warp')
+        else:
+            out.append(f'{i1}if ({c} + warp < {total}) {{')
+            decode(out, i1 + '    ', f'{c} + warp')
+            value_fn(out, i1 + '    ', 'warp')
         out.append(f'{i1}}}')
         out.append(f'{i1}__syncthreads();')
-        out.append(f'{i1}if ((int)threadIdx.x < NWARP * {RN}) {{')
-        out.append(f'{i1}    const int w_ = threadIdx.x % NWARP, rr = threadIdx.x / NWARP;')
+        out.append(f'{i1}if ((int)threadIdx.x < {span} * {RN}) {{')
+        out.append(f'{i1}    const int w_ = threadIdx.x % ({span}), rr = threadIdx.x / ({span});')
         out.append(f'{i1}    if ({c} + w_ < {total}) {{')
         decode(out, i1 + '        ', f'{c} + w_')
         store_fn(out, i1 + '        ', f'tsh[w_ * {RN} + rr]')
@@ -773,10 +785,12 @@ class Lower:
         unit = 'warp' if lanes else 'thread'
         pts = list(axes if points is None else points)
         if lanes and scope == 'grid' and pts and not LANE_STORE_OFF:
-            def value(o, i):
+            def value(o, i, slot):
                 v = self.ex(e, o, i, {'lanes': lanes})
-                o.append(f'{i}if (lane == 0) tsh[warp] = {v};')
-            self.spread_lanes(pts, 1, value, lambda o, i, src: o.append(f'{i}{self.store(name, axes, src)}'), out, ind)
+                o.append(f'{i}if (lane == 0) tsh[{slot}] = {v};')
+            short = len(tops) == 1 and self.static[tops[0][2]] <= LANE_PPW_FOLD
+            self.spread_lanes(pts, 1, value, lambda o, i, src: o.append(f'{i}{self.store(name, axes, src)}'), out, ind,
+                              LANE_PPW if short else 1)
             return unit
         def body(o, i):
             v = self.ex(e, o, i, {'lanes': lanes})
@@ -1014,19 +1028,20 @@ class Lower:
                 out.append(f'{ind}__syncthreads();')
             if pts and not epi and not LANE_STORE_OFF:
                 # store LANE_STORE points together (full sectors), one value per register axis
-                def value(o, i):
+                def value(o, i, slot):
                     kloop(o, i, 'lane', '32', 'true')
                     o.append(f'{i}for (int rr = 0; rr < {RN}; ++rr) for (int o = 16; o > 0; o >>= 1) '
                              f'{acc}[rr] = {FOLD_COMB[op].format(a=acc + "[rr]", b="__shfl_xor_sync(0xffffffffu, " + acc + "[rr], o)")};')
                     o.append(f'{i}if (lane == 0) for (int rr = 0; rr < {RN}; ++rr) {{')
                     self.decode_reg(reg, 'rr', o, i + '    ')
                     o.append(f'{i}    float {v} = {acc}[rr];')
-                    o.append(f'{i}    tsh[warp * {RN} + rr] = {self.ex(e, o, i + "    ", {"subst": {id(fold): v}})};')
+                    o.append(f'{i}    tsh[({slot}) * {RN} + rr] = {self.ex(e, o, i + "    ", {"subst": {id(fold): v}})};')
                     o.append(f'{i}}}')
                 def store(o, i, src):
                     self.decode_reg(reg, 'rr', o, i)
                     o.append(f'{i}{self.store(name, axes, src)}')
-                self.spread_lanes(pts, RN, value, store, out, ind)
+                ppw = LANE_PPW if self.static[kax] <= LANE_PPW_FOLD else 1
+                self.spread_lanes(pts, RN, value, store, out, ind, ppw)
             else:
                 self.spread(pts, 'grid', 'warp', body_fn, out, ind)
             for n in pick: self.staged.pop(n, None)
