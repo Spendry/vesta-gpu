@@ -982,10 +982,29 @@ class Lower:
                            if self.root(n) in self.g and self.root(n) in self.axes_of
                            and set(self.axes_of[self.root(n)]) <= ok_axes} - set(self.staged)) if reg else []
             pick = [n for n in pick if math.prod(self.static[a] for a in self.axes_of[n]) <= STAGE_REG_MAX]
-            if pick:
+            # a small fixed-point value read inside the fold is converted once per block, not per read.
+            # Only blocks with points do it (lanes start at block 0). Run 06: -33 us at B1 for sc.
+            pickx = sorted({self.root(n) for n, _ in self.reads(body) if self.root(n) in self.fx and self.root(n) in self.g}
+                           - set(self.staged) - set(pick))
+            pickx = [n for n in pickx if math.prod(self.static[a] for a in self.axes_of[n]) <= STAGE_MAX]
+            if pickx:
+                total = ' * '.join(f'({self.ext[a]})' for a in pts) or '1'
+                out.append(f'{ind}if (blockIdx.x * NWARP < {total}) {{')
+                out.append(f'{ind}    __syncthreads();')
+                off = max(self.stage_base, self.sh_floats)
+                for n in pickx:
+                    size = math.prod(self.static[a] for a in self.axes_of[n])
+                    out.append(f'{ind}    for (int i_ = threadIdx.x; i_ < {size}; i_ += BLOCKDIM) '
+                               f'sh_f[{off} + i_] = {self.gload(n, "i_")};')
+                    self.staged[n] = off; off += size
+                self.sh_floats = max(self.sh_floats, off)
+                out.append(f'{ind}    __syncthreads();')
+                out.append(f'{ind}}}')
+                pick = pick + pickx
+            if pick and pick != pickx:
                 out.append(f'{ind}__syncthreads();')
-                off = self.stage_base
-                for n in pick:
+                off = max(self.stage_base, self.sh_floats) if pickx else self.stage_base
+                for n in [n for n in pick if n not in pickx]:
                     size = math.prod(self.static[a] for a in self.axes_of[n])
                     out.append(f'{ind}#pragma unroll 4')
                     out.append(f'{ind}for (int i_ = threadIdx.x; i_ < {size}; i_ += BLOCKDIM) '
@@ -1428,7 +1447,8 @@ __device__ __forceinline__ float fv(float4 w, int i) { return i == 0 ? w.x : i =
 __device__ __forceinline__ float fv(float2 w, int i) { return i == 0 ? w.x : w.y; }
 // accumulated outputs are int64 fixed point: integer adds give the same bits in any order
 __device__ __forceinline__ long long f2fx(float x) { return __float2ll_rn(x * 4294967296.0f); }
-__device__ __forceinline__ float fx2f(long long v) { return __ll2float_rn(v) * 2.3283064365386963e-10f; }
+// (two 32-bit conversions and an fma: 20 us/step faster than __ll2float_rn at B1, within 3e-8)
+__device__ __forceinline__ float fx2f(long long v) { return fmaf((float)(unsigned)v, 2.3283064365386963e-10f, (float)(int)(v >> 32)); }
 // Grid barrier. Safe only under a cooperative launch: every block is resident.
 // bar.sync orders the block's writes before thread 0's release-add; the
 // acquire spin plus bar.sync makes every other block's writes visible after.
