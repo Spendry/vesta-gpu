@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use this work, please cite it as below."
 type: software
 title: "Vesta GPU"
-abstract: "A four-form language whose compiler runs a GPT-2 decode step as one persistent CUDA kernel: 1.25x torch.compile at batch 1, reading only weights and KV from GPU memory"
+abstract: "A four-form language whose compiler runs a GPT-2 decode step as one persistent CUDA kernel: 1.31x torch.compile at batch 1, reading only weights and KV from GPU memory"
 authors:
   - family-names: "Pendry"
     given-names: "S."
